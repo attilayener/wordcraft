@@ -2407,6 +2407,57 @@ fn arrow(s: &mut Session, key: &str) {
     run(s, id, if extend { json!({"extend": true}) } else { json!({}) });
 }
 
+#[test]
+fn arrow_keys_skip_wholly_deleted_paragraphs_in_no_markup() {
+    for (text, last) in [("AB\nCD\nEF", 2), ("AB\nCD\nDE\nEF", 3)] {
+        let mut s = typed(text);
+        let after_a = Pos::body(0, 1);
+        let before_f = Pos::body(last, 1);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "select.range", json!({"anchor": after_a, "focus": before_f}));
+        run(&mut s, "text.delete", json!({}));
+        for i in 1..last {
+            let middle = s.doc.para_at(&Pos::body(i, 0)).unwrap();
+            assert!(middle.mark.del.is_some() && middle.runs.iter().all(|r| r.props.del.is_some()));
+        }
+
+        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+        for (from, key, shift, across, next) in [
+            (after_a.clone(), "Right", "Shift+Right", Pos::body(last, 0), Pos::body(last, 2)),
+            (before_f.clone(), "Left", "Shift+Left", Pos::body(0, 2), Pos::body(0, 0)),
+        ] {
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, shift);
+            assert_eq!((&s.sel.anchor, &s.sel.focus), (&from, &across));
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert!(s.sel.is_collapsed());
+            assert_eq!(s.sel.focus, across);
+            arrow(&mut s, key);
+            assert_eq!(s.sel.focus, next);
+        }
+
+        run(&mut s, "review.markup", json!({"value": "allMarkup"}));
+        run(&mut s, "review.trackingOptions", json!({"balloons": "inline"}));
+        for (from, key, expected) in [(Pos::body(0, 2), "Right", Pos::body(1, 0)), (Pos::body(last, 0), "Left", Pos::body(last - 1, 2))] {
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert_eq!(s.sel.focus, expected);
+        }
+    }
+}
+
+#[test]
+fn arrow_keys_stop_in_a_visible_empty_paragraph_in_no_markup() {
+    let mut s = typed("AB\n\nEF");
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    for (from, key) in [(Pos::body(0, 2), "Right"), (Pos::body(2, 0), "Left")] {
+        run(&mut s, "caret.set", json!({"pos": from}));
+        arrow(&mut s, key);
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+    }
+}
+
 /// The equation being edited and the caret in it.
 fn editing(s: &Session) -> Option<(Pos, wordcraft_doc::math_edit::MathPos)> {
     s.math.as_ref().map(|m| (m.at.clone(), m.pos.clone()))
@@ -2498,28 +2549,33 @@ fn arrow_keys_enter_a_visible_equation_across_a_hidden_deletion() {
     let before = "a".len();
     let after = "aé".len();
     let end = MathPos::new(Vec::new(), units(&wordcraft_doc::math::parse_linear("x+y")));
-    for (key, shift_key, equation, from, across, math_pos) in [
-        ("Right", "Shift+Right", after, before, after + equation_width, MathPos::default()),
-        ("Left", "Shift+Left", before, after + equation_width, before, end),
-    ] {
-        let mut s = typed("aéb");
-        let from = Pos::body(0, from);
-        let equation = Pos::body(0, equation);
-        run(&mut s, "caret.set", json!({"pos": equation}));
-        run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
-        run(&mut s, "review.trackChanges", json!({"value": true}));
-        run(&mut s, "select.text", json!({"text": "é"}));
-        run(&mut s, "text.delete", json!({}));
-        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    for markup in ["noMarkup", "allMarkup"] {
+        for (key, shift_key, equation, from, across, math_pos) in [
+            ("Right", "Shift+Right", after, before, after + equation_width, MathPos::default()),
+            ("Left", "Shift+Left", before, after + equation_width, before, end.clone()),
+        ] {
+            let mut s = typed("aéb");
+            let from = Pos::body(0, from);
+            let equation = Pos::body(0, equation);
+            run(&mut s, "caret.set", json!({"pos": equation}));
+            run(&mut s, "insert.equation", json!({"linear": "x+y", "edit": false}));
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "select.text", json!({"text": "é"}));
+            run(&mut s, "text.delete", json!({}));
+            run(&mut s, "review.markup", json!({"value": markup}));
+            if markup == "allMarkup" {
+                run(&mut s, "review.trackingOptions", json!({"balloons": "inline", "deleteMark": "hidden"}));
+            }
 
-        run(&mut s, "caret.set", json!({"pos": from}));
-        arrow(&mut s, shift_key);
-        assert!(editing(&s).is_none(), "{shift_key} extends the selection");
-        assert_eq!((s.sel.anchor.clone(), s.sel.focus.clone()), (from.clone(), Pos::body(0, across)));
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, shift_key);
+            assert!(editing(&s).is_none(), "{shift_key} extends the selection");
+            assert_eq!((s.sel.anchor.clone(), s.sel.focus.clone()), (from.clone(), Pos::body(0, across)));
 
-        run(&mut s, "caret.set", json!({"pos": from}));
-        arrow(&mut s, key);
-        assert_eq!(editing(&s), Some((equation, math_pos)));
+            run(&mut s, "caret.set", json!({"pos": from}));
+            arrow(&mut s, key);
+            assert_eq!(editing(&s), Some((equation, math_pos)), "{key} with {markup}");
+        }
     }
 }
 
@@ -3517,11 +3573,11 @@ fn autocorrect_capitalisation_follows_turkic_case_mapping() {
 fn change_case_follows_turkic_case_mapping() {
     for tag in ["tr-TR", "az-AZ", "crh"] {
         for (mode, input, want) in [
-            ("upper", "istanbul", "İSTANBUL"),
-            ("lower", "IŞIK", "ışık"),
-            ("title", "istanbul güzel", "İstanbul Güzel"),
-            ("sentence", "istanbul. izmir", "İstanbul. İzmir"),
-            ("toggle", "iI", "İı"),
+            ("upper", "istanbul ışık", "İSTANBUL IŞIK"),
+            ("lower", "İSTANBUL IŞIK", "istanbul ışık"),
+            ("title", "istanbul ışık", "İstanbul Işık"),
+            ("sentence", "istanbul. izmir. ışık.", "İstanbul. İzmir. Işık."),
+            ("toggle", "iIİı", "İıiI"),
         ] {
             let mut s = s();
             run(&mut s, "review.language", json!({"lang": tag, "default": true}));
@@ -3538,17 +3594,20 @@ fn change_case_follows_turkic_case_mapping() {
     run(&mut s, "format.changeCase", json!({"mode": "title"}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Istanbul", "en-US");
     // Mixed runs: each run's own language decides.
-    let mut s = self::s();
-    run(&mut s, "text.insert", json!({"text": "IŞIK IŞIK", "raw": true}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 5), "extend": true}));
-    run(&mut s, "review.language", json!({"lang": "tr-TR"}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 6)}));
-    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 11), "extend": true}));
-    run(&mut s, "review.language", json!({"lang": "en-US"}));
-    run(&mut s, "select.all", json!({}));
-    run(&mut s, "format.changeCase", json!({"mode": "lower"}));
-    assert_eq!(s.doc.plain_text(StoryRef::Body), "ışık işik", "mixed runs");
+    for (mode, first, second, want) in [
+        ("lower", "IŞIK ", "IŞIK", "ışık işik"),
+        ("title", "istanbul ", "istanbul", "İstanbul Istanbul"),
+        ("upper", "istanbul ", "istanbul", "İSTANBUL ISTANBUL"),
+    ] {
+        let mut s = self::s();
+        run(&mut s, "review.language", json!({"lang": "tr-TR"}));
+        run(&mut s, "text.insert", json!({"text": first, "raw": true}));
+        run(&mut s, "review.language", json!({"lang": "en-US"}));
+        run(&mut s, "text.insert", json!({"text": second, "raw": true}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "format.changeCase", json!({"mode": mode}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), want, "mixed runs {mode}");
+    }
 }
 
 // Spelling as you type (#1552): the word being typed gets no red squiggle until the caret leaves
